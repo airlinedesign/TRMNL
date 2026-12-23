@@ -14,7 +14,9 @@ import csv
 import io
 import json
 import os
+import sys
 import subprocess
+import tempfile
 import urllib.request
 import zipfile
 from datetime import datetime, timezone, timedelta
@@ -202,14 +204,55 @@ def next_trains(now: datetime, count: int = SHOW_TRAINS) -> list:
     return results
 
 
+def _gtfs_zip(now: datetime, api_key: str) -> "zipfile.ZipFile":
+    """
+    ODPT publishes each Kanto Bus timetable under the exact date it takes
+    effect (e.g. 20261201); other dates return 404. Find the newest published
+    version on or before today. The result is cached for the rest of the day so
+    we only probe once per day, not on every 2-minute run.
+    """
+    base = GTFS_URL.split("?")[0]
+    cache_path = os.path.join(tempfile.gettempdir(), "trmnl_gtfs_version.json")
+    today = now.strftime("%Y%m%d")
+
+    def fetch(date_str: str) -> "zipfile.ZipFile":
+        url = f"{base}?date={date_str}&acl:consumerKey={api_key}"
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; TRMNL-Dashboard/1.0)",
+        })
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return zipfile.ZipFile(io.BytesIO(r.read()))
+
+    # Reuse the version found earlier today
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cached = json.load(f)
+        if cached.get("checked") == today:
+            return fetch(cached["version"])
+    except Exception:
+        pass  # no/stale/bad cache or the cached version vanished: probe again
+
+    day = now
+    for _ in range(120):
+        d = day.strftime("%Y%m%d")
+        try:
+            zf = fetch(d)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise  # key problem or server error: not a missing version
+            day -= timedelta(days=1)
+            continue
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump({"checked": today, "version": d}, f)
+        except OSError:
+            pass
+        return zf
+    raise RuntimeError("no Kanto Bus GTFS version found in the last 120 days")
+
+
 def next_buses(now: datetime, api_key: str, count: int = SHOW_BUSES) -> list:
-    # Download Kanto Bus GTFS zip
-    url = f"{GTFS_URL}&acl:consumerKey={api_key}"
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; TRMNL-Dashboard/1.0)",
-    })
-    with urllib.request.urlopen(req, timeout=30) as r:
-        zf = zipfile.ZipFile(io.BytesIO(r.read()))
+    zf = _gtfs_zip(now, api_key)
 
     def read_csv(name):
         with zf.open(name) as f:
@@ -366,8 +409,23 @@ def main():
     odpt_key = get_secret("trmnl-odpt-api-key", "ODPT_API_KEY")
 
     trains  = next_trains(now)
-    buses   = next_buses(now, odpt_key) if odpt_key else []
-    weather = fetch_weather(LAT, LON)
+    stamp   = now.strftime('%H:%M:%S')
+
+    # A failure in one data source must not stop the whole update.
+    buses = []
+    if odpt_key:
+        try:
+            buses = next_buses(now, odpt_key)
+        except Exception as e:
+            print(f"[{stamp}] ! bus data unavailable: {e!r}", file=sys.stderr)
+
+    try:
+        weather = fetch_weather(LAT, LON)
+    except Exception as e:
+        print(f"[{stamp}] ! weather unavailable: {e!r}", file=sys.stderr)
+        weather = {"temp_c": "--", "feels_like_c": "--", "high_c": "--",
+                   "low_c": "--", "humidity_pct": "--", "rain_pct": "--",
+                   "umbrella": False}
 
     day_names = ["MONDAY","TUESDAY","WEDNESDAY","THURSDAY","FRIDAY","SATURDAY","SUNDAY"]
     month_names = ["JANUARY","FEBRUARY","MARCH","APRIL","MAY","JUNE",
@@ -419,8 +477,16 @@ def main():
             with urllib.request.urlopen(req) as r:
                 print(f"[{now.strftime('%H:%M:%S')}] ✓ Pushed to TRMNL: {r.status} — {payload['train_display']}")
         except urllib.error.HTTPError as e:
-            print(f"[{now.strftime('%H:%M:%S')}] ✗ HTTP {e.code}: {e.reason}")
-            print(e.read().decode())
+            print(f"[{now.strftime('%H:%M:%S')}] ✗ HTTP {e.code}: {e.reason}", file=sys.stderr)
+            print(e.read().decode(), file=sys.stderr)
+            if e.code in (401, 403, 404):
+                print("  The webhook URL was probably rotated. Update the Keychain item "
+                      "'trmnl-webhook-url' and the GitHub secret TRMNL_WEBHOOK_URL.",
+                      file=sys.stderr)
+            sys.exit(1)
+        except urllib.error.URLError as e:
+            print(f"[{now.strftime('%H:%M:%S')}] ✗ could not reach TRMNL: {e.reason}", file=sys.stderr)
+            sys.exit(1)
     else:
         with open("api/data.json", "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
